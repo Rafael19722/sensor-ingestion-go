@@ -1,77 +1,126 @@
-# Sensor Ingestion Service (Golang)
+<h1 align="center">Sensor Ingestion</h1>
 
-A high-performance IoT sensor ingestion microservice built with **Go** and **Gin-Gonic**. It authenticates incoming telemetries using **JWT** and publishes them to **RabbitMQ** for asynchronous processing.
+<p align="center">
+  Do sensor da geladeira até a fila, sem perder a leitura no caminho.
+</p>
 
-## Tech Stack
-- **Go** (1.22+)
-- **Gin-Gonic** (HTTP Router)
-- **RabbitMQ** via AMQP 0.9.1
-- **JWT-Go** (v5)
+<p align="center">
+  <strong>Português</strong> · <a href="README.en.md">English</a> · <a href="https://github.com/Rafael19722/omnisense">OmniSense</a>
+</p>
 
-## Features
-- **Ultra-fast response times** (microsecond-level latency)
-- **JWT Authentication middleware** with automatic tenant isolation (`tenant_id` extraction)
-- **RabbitMQ queue declaration and publishing**
-- **Resilient RabbitMQ connection retry mechanism**
-- **Graceful resource shutdown**
+<p align="center">
+  <img alt="Go" src="https://img.shields.io/badge/Go-00ADD8?logo=go&logoColor=white">
+  <img alt="Gin" src="https://img.shields.io/badge/Gin-008ECF?logo=gin&logoColor=white">
+  <img alt="RabbitMQ" src="https://img.shields.io/badge/RabbitMQ-FF6600?logo=rabbitmq&logoColor=white">
+  <img alt="ESP32" src="https://img.shields.io/badge/ESP32-E7352C?logo=espressif&logoColor=white">
+</p>
 
-## Getting Started
+Um ESP32 mede a temperatura e envia para este serviço em Go. Ele confere o token, marca se a leitura é significativa e publica no RabbitMQ.
 
-### 1. Requirements
-Ensure you have **Go 1.22+** installed and **RabbitMQ** running on `localhost:5672` (e.g., via Docker).
+Esta é a **versão inicial** da ingestão do [OmniSense](https://github.com/Rafael19722/omnisense), que monitora cadeia fria. O código da plataforma atual é privado.
 
-### 2. Configuration
-Create a `.env` file in the root directory:
+## Arquitetura
+
+```mermaid
+flowchart LR
+    S["ESP32<br/>DS18B20 · DHT22"] -->|"POST /ingest + JWT"| G["Ingestão · Go"]
+    S -.->|sem rede| F[("Memória flash")]
+    F -.->|reenvia| G
+    G --> Q1[["sensor_queue"]]
+    G --> Q2[["sensor_queue_python"]]
+```
+
+As duas filas recebem as mesmas mensagens, uma para cada consumidor. O firmware está em [`firmware/`](firmware/pharmatrack_sensor/pharmatrack_sensor.ino).
+
+## Decisões que podiam ter sido outras
+
+<details>
+<summary><strong>O sensor não decide o que importa</strong></summary>
+<br>
+
+O ESP32 envia tudo a cada 10 segundos. Quem marca a leitura como significativa é o serviço: a primeira do sensor, uma variação de 0,5 °C ou 5 minutos desde a última marcada. Mudar a regra não exige regravar os aparelhos.
+
+</details>
+
+<details>
+<summary><strong>Todas as leituras vão para a fila</strong></summary>
+<br>
+
+A leitura que não é significativa também é publicada, com `isSignificant: false`. Cada consumidor escolhe o que usar.
+
+</details>
+
+<details>
+<summary><strong>Sem rede, o sensor guarda</strong></summary>
+<br>
+
+Se o envio falha, a leitura fica na memória flash com a hora em que foi medida, e é reenviada depois. Cabem 2.000 leituras, cerca de 5 horas. Passando disso, as mais antigas são descartadas.
+
+</details>
+
+<details>
+<summary><strong>O cliente vem do token, não do corpo</strong></summary>
+<br>
+
+O `tenant_id` sai do JWT assinado. Um sensor não consegue gravar em nome de outro cliente mudando o JSON.
+
+</details>
+
+## Como rodar
+
+Você precisa de Go 1.25 e Docker.
+
+```bash
+git clone https://github.com/Rafael19722/sensor-ingestion-go.git
+cd sensor-ingestion-go
+docker run -d --name rabbitmq -p 5672:5672 -e RABBITMQ_DEFAULT_USER=admin -e RABBITMQ_DEFAULT_PASS=secret rabbitmq:3-alpine
+```
+
+Crie o `.env`:
+
 ```env
 PORT=8080
-JWT_SECRET=super-secret-jwt-key-change-in-prod-2026
+JWT_SECRET=
 RABBITMQ_URL=amqp://admin:secret@localhost:5672/
+SIGNIFICANT_INTERVAL_MINUTES=5
+SIGNIFICANT_DELTA_C=0.5
 ```
 
-### 3. Install Dependencies
+Em `JWT_SECRET`, use um valor gerado com `openssl rand -hex 32`. Quando o RabbitMQ terminar de subir:
+
 ```bash
-go mod tidy
+go run .
 ```
 
-### 4. Running the Service
+## Enviando uma leitura
+
+O token é um JWT assinado em HS256 com o `JWT_SECRET`, com o campo `tenant_id`.
+
 ```bash
-go run main.go
+curl http://localhost:8080/ingest \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"macAddress":"00:1B:44:11:3A:B7","temperature":4.5,"humidity":42,"timestamp":"2026-06-09T14:15:00Z"}'
 ```
 
-## API Specification
+Só `macAddress` e `temperature` são obrigatórios. Sem `timestamp`, vale a hora do servidor.
 
-### Health Check
-`GET /health`
+| Resposta | Quando |
+|---|---|
+| `202` | Leitura publicada nas filas |
+| `400` | Corpo inválido |
+| `401` | Token ausente, inválido ou sem `tenant_id` |
+| `503` | Fila indisponível. O sensor guarda e tenta de novo |
 
-**Response (200 OK):**
-```json
-{
-  "service": "sensor-ingestion-go",
-  "status": "healthy"
-}
-```
+`GET /health` diz se o servidor HTTP está no ar.
 
-### Ingest Telemetry
-`POST /ingest`
+## O que isso não resolve
 
-**Headers:**
-- `Content-Type: application/json`
-- `Authorization: Bearer <JWT_TOKEN>`
+- Se a conexão com o RabbitMQ cai depois de iniciado, o serviço responde `503` até ser reiniciado, e o `/health` não acusa.
+- Se só uma das filas falhar, o sensor reenvia, e a outra recebe a leitura repetida.
+- A última leitura marcada fica na memória. Ao reiniciar, a próxima de cada sensor conta como significativa.
+- O projeto não tem testes automatizados.
 
-**Request Body:**
-```json
-{
-  "macAddress": "00:1B:44:11:3A:B7",
-  "temperature": 4.5,
-  "humidity": 42.0,
-  "timestamp": "2026-06-09T14:15:00Z"
-}
-```
+## Autor
 
-**Response (202 Accepted):**
-```json
-{
-  "message": "Sensor read recieved with success and send to process",
-  "tenantId": "tenant_filial_rj_123"
-}
-```
+**Rafael Rangel** · [Portfólio](https://portifolio.rafaelrangelalmeida.com/#omnisense) · [LinkedIn](https://www.linkedin.com/in/rafael-rangel1/) · [GitHub](https://github.com/Rafael19722)
